@@ -42,6 +42,7 @@ import {
   clearTurnInflight,
   isTurnCanceled,
   isTurnSuperseded,
+  markTurnCanceled,
   cacheXYConfig,
   getCurrentTaskId,
   getCurrentMessageId,
@@ -209,6 +210,9 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
       }
       const log = logger.withContext(sessionId, taskId);
       log.log(`[BOT] Tasks cancel request`);
+      // tasks/cancel 的 canceled 响应已经是该 task 的终态。先记录再发送，
+      // 使 queuedFollowupLifecycle.onComplete 即使并发触发也不会重复补 final。
+      markTurnCanceled(sessionId, taskId);
       const config = resolveXYConfig(cfg);
       await sendTasksCancelResponse({
         config,
@@ -834,6 +838,53 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
     // 提前截断在途回复。steer 直接注入成功的路径在上方已 return，不会登记。
     markTurnInflight(parsed.sessionId, parsed.taskId);
 
+    // OpenClaw 在 followup 因 cap 被挤出时会完成 queuedFollowupLifecycle，
+    // 但不会执行该 turn，端侧因此一直等不到终帧。onComplete 也会在正常
+    // followup 完成后触发，所以用 queuedDeliveryCorrelations.begin 标记真实
+    // 开跑；只有“已入队、未开跑”的完成才按 steer 的旧任务收尾方式补空 final。
+    let queuedFollowup = false;
+    let queuedFollowupStarted = false;
+    let queuedFollowupClosed = false;
+    const closeDroppedQueuedFollowup = async (): Promise<void> => {
+      if (!queuedFollowup || queuedFollowupStarted || queuedFollowupClosed) return;
+      queuedFollowupClosed = true;
+      if (isTurnCanceled(parsed.sessionId, parsed.taskId)) {
+        log.log(`[INBOUND-QUEUE] Dropped followup was canceled; skipping duplicate final`);
+        return;
+      }
+      try {
+        // 与 direct steer 一致：不中止其他 run，只关闭这个被丢弃的设备任务。
+        // taskId/messageId 必须固定为本 turn，不能读可能已更新到新 turn 的链尾。
+        getSession(parsed.sessionId)?.outboundQueue.purge(parsed.taskId);
+        await sendA2AResponse({
+          config,
+          sessionId: parsed.sessionId,
+          taskId: parsed.taskId,
+          messageId: parsed.messageId,
+          text: "",
+          append: true,
+          final: true,
+        });
+        log.log(`[INBOUND-QUEUE] Sent final for dropped followup`);
+      } catch (err) {
+        log.error(`[INBOUND-QUEUE] Failed to send dropped-followup final:`, err);
+      }
+    };
+    const dispatchReplyOptions = {
+      ...replyOptions,
+      queuedDeliveryCorrelations: [
+        ...(replyOptions.queuedDeliveryCorrelations ?? []),
+        { begin: () => { queuedFollowupStarted = true; } },
+      ],
+      queuedFollowupLifecycle: {
+        onEnqueued: () => {
+          queuedFollowup = true;
+          log.log(`[INBOUND-QUEUE] Followup enqueued`);
+        },
+        onComplete: closeDroppedQueuedFollowup,
+      },
+    };
+
     await core.channel.reply.withReplyDispatcher({
       dispatcher,
       onSettled: async () => {
@@ -912,8 +963,8 @@ export async function handleXYMessage(params: HandleXYMessageParams): Promise<vo
                 cfg: dispatchCfg,
                 dispatcher,
                 replyOptions: nativeImages.length > 0
-                  ? { ...replyOptions, images: nativeImages, imageOrder: nativeImages.map(() => "inline" as const) }
-                  : replyOptions,
+                  ? { ...dispatchReplyOptions, images: nativeImages, imageOrder: nativeImages.map(() => "inline" as const) }
+                  : dispatchReplyOptions,
               });
 
               log.log(`[BOT-DISPATCH] dispatchReplyFromConfig returned, result=${JSON.stringify(result)}`);

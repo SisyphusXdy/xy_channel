@@ -21781,6 +21781,7 @@ async function handleXYMessage(params) {
       }
       const log2 = logger.withContext(sessionId, taskId);
       log2.log(`[BOT] Tasks cancel request`);
+      markTurnCanceled(sessionId, taskId);
       const config2 = resolveXYConfig(cfg);
       await sendTasksCancelResponse({
         config: config2,
@@ -22261,6 +22262,48 @@ async function handleXYMessage(params) {
     };
     log.log(`[BOT-DISPATCH] withReplyDispatcher starting, sessionKey=${route.sessionKey}`);
     markTurnInflight(parsed.sessionId, parsed.taskId);
+    let queuedFollowup = false;
+    let queuedFollowupStarted = false;
+    let queuedFollowupClosed = false;
+    const closeDroppedQueuedFollowup = async () => {
+      if (!queuedFollowup || queuedFollowupStarted || queuedFollowupClosed) return;
+      queuedFollowupClosed = true;
+      if (isTurnCanceled(parsed.sessionId, parsed.taskId)) {
+        log.log(`[INBOUND-QUEUE] Dropped followup was canceled; skipping duplicate final`);
+        return;
+      }
+      try {
+        getSession(parsed.sessionId)?.outboundQueue.purge(parsed.taskId);
+        await sendA2AResponse({
+          config,
+          sessionId: parsed.sessionId,
+          taskId: parsed.taskId,
+          messageId: parsed.messageId,
+          text: "",
+          append: true,
+          final: true
+        });
+        log.log(`[INBOUND-QUEUE] Sent final for dropped followup`);
+      } catch (err) {
+        log.error(`[INBOUND-QUEUE] Failed to send dropped-followup final:`, err);
+      }
+    };
+    const dispatchReplyOptions = {
+      ...replyOptions,
+      queuedDeliveryCorrelations: [
+        ...replyOptions.queuedDeliveryCorrelations ?? [],
+        { begin: () => {
+          queuedFollowupStarted = true;
+        } }
+      ],
+      queuedFollowupLifecycle: {
+        onEnqueued: () => {
+          queuedFollowup = true;
+          log.log(`[INBOUND-QUEUE] Followup enqueued`);
+        },
+        onComplete: closeDroppedQueuedFollowup
+      }
+    };
     await core.channel.reply.withReplyDispatcher({
       dispatcher,
       onSettled: async () => {
@@ -22314,7 +22357,7 @@ async function handleXYMessage(params) {
                 ctx: ctxPayload,
                 cfg: dispatchCfg,
                 dispatcher,
-                replyOptions: nativeImages.length > 0 ? { ...replyOptions, images: nativeImages, imageOrder: nativeImages.map(() => "inline") } : replyOptions
+                replyOptions: nativeImages.length > 0 ? { ...dispatchReplyOptions, images: nativeImages, imageOrder: nativeImages.map(() => "inline") } : dispatchReplyOptions
               });
               log.log(`[BOT-DISPATCH] dispatchReplyFromConfig returned, result=${JSON.stringify(result)}`);
               return result;

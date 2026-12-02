@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   sendStatusUpdate: vi.fn(),
   legacySendStatusUpdate: vi.fn(),
   sendA2AResponse: vi.fn(),
+  sendTasksCancelResponse: vi.fn(),
   sendDisplayTaskCardData: vi.fn(),
   extractModelInput: vi.fn(),
   extractModelName: vi.fn(),
@@ -110,7 +111,7 @@ vi.mock("../src/config.js", () => ({
 vi.mock("../src/formatter.js", () => ({
   sendStatusUpdate: mocks.sendStatusUpdate,
   sendClearContextResponse: vi.fn(),
-  sendTasksCancelResponse: vi.fn(),
+  sendTasksCancelResponse: mocks.sendTasksCancelResponse,
   sendA2AResponse: mocks.sendA2AResponse,
   sendDisplayTaskCardData: mocks.sendDisplayTaskCardData,
   sendFileArtifacts: vi.fn(),
@@ -158,6 +159,7 @@ import {
   deleteSession,
   getCurrentTaskId,
   getOrCreateSession,
+  isTurnCanceled,
   listSessions,
   markTurnCanceled,
   registerTask,
@@ -191,6 +193,7 @@ describe("bot steer fallback sequencing", () => {
     mocks.sendStatusUpdate.mockResolvedValue(undefined);
     mocks.legacySendStatusUpdate.mockResolvedValue(undefined);
     mocks.sendA2AResponse.mockResolvedValue(undefined);
+    mocks.sendTasksCancelResponse.mockResolvedValue(undefined);
     const dispatcher = {
       dispatcher: {},
       replyOptions: {},
@@ -538,6 +541,88 @@ describe("bot steer fallback sequencing", () => {
       final: true, text: expect.stringContaining("无法确认会话状态"),
     }));
     expect(getCurrentTaskId("session-steer")).toBe("task-old");
+  });
+
+  it("closes a followup evicted before execution with one empty final", async () => {
+    mocks.tryDirectSteer.mockReturnValue({ ok: false, reason: "queue-rejected" });
+    let lifecycle: any;
+    let correlations: any[];
+    mocks.dispatchReplyFromConfig.mockImplementation(async ({ replyOptions }) => {
+      lifecycle = replyOptions.queuedFollowupLifecycle;
+      correlations = replyOptions.queuedDeliveryCorrelations;
+      lifecycle.onEnqueued();
+      return { queuedFinal: false };
+    });
+
+    await handleXYMessage({
+      cfg: {}, runtime: { error: mocks.error }, message, accountId: "default",
+      waitForPreviousTurn: async () => {},
+    });
+    await lifecycle.onComplete();
+    await lifecycle.onComplete();
+
+    expect(correlations).toHaveLength(1);
+    expect(mocks.sendA2AResponse).toHaveBeenCalledTimes(1);
+    expect(mocks.sendA2AResponse).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: "session-steer",
+      taskId: "task-new",
+      messageId: "message-new",
+      text: "",
+      append: true,
+      final: true,
+    }));
+  });
+
+  it("does not add a final when the queued followup actually ran", async () => {
+    mocks.tryDirectSteer.mockReturnValue({ ok: false, reason: "queue-rejected" });
+    let lifecycle: any;
+    let beginQueuedRun: (() => void) | undefined;
+    mocks.dispatchReplyFromConfig.mockImplementation(async ({ replyOptions }) => {
+      lifecycle = replyOptions.queuedFollowupLifecycle;
+      const correlation = replyOptions.queuedDeliveryCorrelations.at(-1);
+      beginQueuedRun = () => { correlation.begin(); };
+      lifecycle.onEnqueued();
+      return { queuedFinal: false };
+    });
+
+    await handleXYMessage({
+      cfg: {}, runtime: { error: mocks.error }, message, accountId: "default",
+      waitForPreviousTurn: async () => {},
+    });
+    beginQueuedRun?.();
+    await lifecycle.onComplete();
+
+    expect(mocks.sendA2AResponse).not.toHaveBeenCalled();
+  });
+
+  it("does not repeat the terminal frame when an evicted followup received cancel", async () => {
+    mocks.tryDirectSteer.mockReturnValue({ ok: false, reason: "queue-rejected" });
+    let lifecycle: any;
+    mocks.dispatchReplyFromConfig.mockImplementation(async ({ replyOptions }) => {
+      lifecycle = replyOptions.queuedFollowupLifecycle;
+      lifecycle.onEnqueued();
+      return { queuedFinal: false };
+    });
+
+    await handleXYMessage({
+      cfg: {}, runtime: { error: mocks.error }, message, accountId: "default",
+      waitForPreviousTurn: async () => {},
+    });
+    await handleXYMessage({
+      cfg: {},
+      runtime: { error: mocks.error },
+      message: {
+        method: "tasks/cancel",
+        id: "cancel-request",
+        params: { sessionId: "session-steer", id: "task-new" },
+      } as any,
+      accountId: "default",
+    });
+    await lifecycle.onComplete();
+
+    expect(isTurnCanceled("session-steer", "task-new")).toBe(true);
+    expect(mocks.sendTasksCancelResponse).toHaveBeenCalledTimes(1);
+    expect(mocks.sendA2AResponse).not.toHaveBeenCalled();
   });
 
 });
